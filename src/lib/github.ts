@@ -12,6 +12,18 @@ type GitHubDetails = Pick<Project, "licence" | "lastUpdated">;
 /** Links to the files a contributor should read first. One the project doesn't have is left out. */
 export type ProjectGuides = { contributing?: string; codeOfConduct?: string };
 
+export type LatestIssue = {
+  project: Project;
+  title: string;
+  url: string;
+  createdAt: string;
+};
+
+type IssueSearch = {
+  count: number;
+  newestUnassigned?: Omit<LatestIssue, "project">;
+};
+
 // Labels that invite contributors, written as normalizeLabel leaves them.
 const knownLabels: Record<IssueGroup, readonly string[]> = {
   beginner: ["goodfirstissue", "firsttimersonly", "beginnerfriendly"],
@@ -115,25 +127,46 @@ async function getMatchedLabels(
   }
 }
 
-async function countOpenIssues(
+async function searchOpenIssues(
   repoUrl: string,
   labels: readonly string[],
-): Promise<number | undefined> {
+): Promise<IssueSearch | undefined> {
   "use cache";
 
   try {
     const search = new URLSearchParams({
       q: `repo:${getRepoName(repoUrl)} ${getIssueSearch(labels)}`,
-      per_page: "1",
+      sort: "created",
+      order: "desc",
+      per_page: "100",
     });
     const response = await fetchFromGitHub(
       `https://api.github.com/search/issues?${search}`,
     );
-    const { total_count } = await response.json();
+    const {
+      total_count,
+      items,
+    }: {
+      total_count: number;
+      items: {
+        title: string;
+        html_url: string;
+        created_at: string;
+        assignees: unknown[];
+      }[];
+    } = await response.json();
+    const newest = items.find((issue) => issue.assignees.length === 0);
     cacheLife("days");
-    return total_count;
+    return {
+      count: total_count,
+      newestUnassigned: newest && {
+        title: newest.title,
+        url: newest.html_url,
+        createdAt: newest.created_at,
+      },
+    };
   } catch (error) {
-    console.warn(`No issue count for ${repoUrl}:`, error);
+    console.warn(`No issues for ${repoUrl}:`, error);
     cacheLife("hours");
     return undefined;
   }
@@ -145,15 +178,38 @@ async function getIssueDetails({
 }: Project): Promise<Pick<Project, "matchedLabels" | "issueCounts">> {
   const matchedLabels = await getMatchedLabels(repoUrl);
   const labels = getIssueLabels({ issueLabels, matchedLabels });
-  const count = (group: IssueGroup) =>
+  const count = async (group: IssueGroup) =>
     labels[group].length > 0
-      ? countOpenIssues(repoUrl, labels[group])
+      ? (await searchOpenIssues(repoUrl, labels[group]))?.count
       : undefined;
   const [beginner, helpWanted] = await Promise.all([
     count("beginner"),
     count("helpWanted"),
   ]);
   return { matchedLabels, issueCounts: { beginner, helpWanted } };
+}
+
+/** The newest good first issue of each project that nobody is assigned to, newest first. */
+export async function getLatestIssues(
+  projects: readonly Project[],
+): Promise<LatestIssue[]> {
+  const issues = await Promise.all(
+    projects.map(async (project) => {
+      const matchedLabels = await getMatchedLabels(project.repoUrl);
+      const { beginner } = getIssueLabels({ ...project, matchedLabels });
+      const found =
+        beginner.length > 0
+          ? await searchOpenIssues(project.repoUrl, beginner)
+          : undefined;
+      return found?.newestUnassigned
+        ? [{ project, ...found.newestUnassigned }]
+        : [];
+    }),
+  );
+  return issues
+    .flat()
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+    .slice(0, 3);
 }
 
 /** The project with what GitHub says about it. Whatever GitHub doesn't give is left out. */

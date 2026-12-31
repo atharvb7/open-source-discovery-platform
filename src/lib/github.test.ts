@@ -1,6 +1,10 @@
 import { cacheLife } from "next/cache";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { getProjectGuides, withGitHubDetails } from "@/lib/github";
+import {
+  getLatestIssues,
+  getProjectGuides,
+  withGitHubDetails,
+} from "@/lib/github";
 import type { Project } from "@/lib/projectHelpers";
 
 vi.mock("next/cache", () => ({ cacheLife: vi.fn() }));
@@ -29,7 +33,7 @@ function mockGitHub(
     const url = new URL(String(input));
     const count = counts[url.searchParams.get("q") ?? ""];
     if (url.pathname === "/search/issues" && count !== undefined) {
-      return Response.json({ total_count: count });
+      return Response.json({ total_count: count, items: [] });
     }
     return answers[url.href]?.() ?? new Response("{}", { status: 404 });
   });
@@ -115,6 +119,77 @@ describe("GitHub details", () => {
     expect(
       fetchMock.mock.calls.filter(([url]) => String(url).includes("/search/")),
     ).toHaveLength(1);
+  });
+
+  describe("latest issues", () => {
+    const listed = ["one", "two", "three", "four"].map((name, index) => ({
+      ...project,
+      id: index + 1,
+      name,
+      repoUrl: `https://github.com/octocat/${name}`,
+      issueLabels: { beginner: ["easy"], helpWanted: ["help"] },
+    }));
+    const issue = (title: string, day: number, assignees: object[] = []) => ({
+      title,
+      html_url: `https://github.com/octocat/x/issues/${day}`,
+      created_at: `2026-12-${day}T10:00:00Z`,
+      assignees,
+    });
+
+    /** Answers the search for "easy" in each repository, and no other. */
+    function mockSearch(found: Record<string, ReturnType<typeof issue>[]>) {
+      fetchMock.mockImplementation(async (input) => {
+        const query = new URL(String(input)).searchParams;
+        const name = /^repo:octocat\/(\w+) .*label:"easy"$/.exec(
+          query.get("q") ?? "",
+        )?.[1];
+        const items = name && found[name];
+        if (!items) {
+          return new Response("{}", { status: 403 });
+        }
+        expect(query.get("sort")).toBe("created");
+        expect(query.get("order")).toBe("desc");
+        return Response.json({ total_count: items.length, items });
+      });
+    }
+
+    it("takes each project's newest unassigned issue, newest first, 3 at most", async () => {
+      mockSearch({
+        one: [issue("Oldest", 11)],
+        two: [issue("Taken", 29, [{ login: "a" }]), issue("Free", 20)],
+        three: [issue("Newest", 28), issue("Second of three", 27)],
+        four: [issue("Third", 15)],
+      });
+
+      expect(await getLatestIssues(listed)).toEqual([
+        {
+          project: listed[2],
+          title: "Newest",
+          url: "https://github.com/octocat/x/issues/28",
+          createdAt: "2026-12-28T10:00:00Z",
+        },
+        expect.objectContaining({ project: listed[1], title: "Free" }),
+        expect.objectContaining({ project: listed[3], title: "Third" }),
+      ]);
+    });
+
+    it("leaves out a project without a free issue or an answer", async () => {
+      mockSearch({
+        one: [],
+        two: [issue("Taken", 29, [{ login: "a" }])],
+        four: [issue("Free", 15)],
+      });
+
+      expect(await getLatestIssues(listed)).toEqual([
+        expect.objectContaining({ project: listed[3], title: "Free" }),
+      ]);
+    });
+
+    it("finds none when GitHub can't be reached", async () => {
+      fetchMock.mockRejectedValue(new TypeError("fetch failed"));
+
+      expect(await getLatestIssues(listed)).toEqual([]);
+    });
   });
 
   it.each([

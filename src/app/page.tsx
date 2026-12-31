@@ -1,6 +1,9 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { JsonLd } from "@/components/JsonLd";
+import { LatestIssues } from "@/components/LatestIssues";
+import { getLatestIssues } from "@/lib/github";
+import { getProjects } from "@/lib/projects";
 import {
   feedAlternates,
   sharedOpenGraph,
@@ -25,7 +28,10 @@ export const metadata: Metadata = {
   },
 };
 
-export default function Home() {
+export default async function Home() {
+  const projects = getProjects();
+  const latestIssues = await getLatestIssues(projects);
+
   return (
     <div className="page max-md:px-[24px]">
       <JsonLd
@@ -67,6 +73,7 @@ export default function Home() {
           </Link>
         </p>
       </div>
+      <LatestIssues issues={latestIssues} projectCount={projects.length} />
       <section id="why-this-exists" className="mx-auto max-w-2xl text-left">
         <h2>Why this exists</h2>
         <p className="mb-4">
